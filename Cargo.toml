@@ -1,7 +1,7 @@
 [package]
 name = "virtual-agent"
 description = "Virtual Agent — the user-facing profile-management facade over awp: where profiles live, how they are saved, edited, updated and shared. awp stays the runtime; this crate owns the custody layer."
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -19,6 +19,13 @@ name = "va"
 path = "src/bin/va.rs"
 
 [dependencies]
-awp = { package = "agents-with-profiles", path = "../Agents-With-Profiles", version = "0.1.0", default-features = false }
+a4aa = "0.6.0"
+awp = { package = "agents-with-profiles", version = "0.3.0", default-features = false, features = ["dialects", "presets"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+] }

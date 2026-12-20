@@ -23,14 +23,33 @@ Corollaries:
 
 - A profile that fails `awp::Registry::from_document` never lands in the
   store — custody without validation is just file copying.
-- `va` never talks to an agent process directly. Execution stays in the
-  runtime; custody stays here. The one exception is `va serve`, a
-  session facade that relays `a4aa.v1` to a managed `a4aa serve` child —
-  it resolves the session/open selector, pins a custody record
-  (selector, spec hash, registry hash) onto the result, and forwards
-  every other message verbatim. Relaying is not agent semantics: the
-  facade adds provenance, not behavior, and passes permission requests,
-  cancellation and uncertain-effect state through untouched.
+- `va` does not execute agent turns. Execution stays in the runtime;
+  custody stays here. `va set` and `va profile add` admit a write only
+  after a deterministic format verifier accepts the entity's parameters
+  — program path/PATH, cwd, env names and sources, lane fields. No
+  process is spawned; a refusal names the failing parameter.
+  `va profile add --preset` fills a canonical agent spec from AwP's
+  preset library (verified program, argv, inheritAll env with no
+  per-preset host-env constraint) rather than storing a hand-assembled
+  command line;
+  `va serve` is a session facade that relays `a4aa.v1` to a managed
+  `a4aa serve` child — it resolves the session/open selector into the
+  binding's ordered candidate chain, runs the same verifier on each
+  candidate spec before spawn, walks the chain until a candidate
+  answers (`error.data.attempts` records how many were tried), pins a
+  custody record (selector, `custody.profile`, spec hash, registry
+  hash) onto the result and served prompts, aliases the host-facing
+  session id across failover hops, and reopens the next candidate on a
+  mid-run `retryable` failure — replaying the verbatim prompt when the
+  effect is certain, or when the host declared `replayUncertain` at
+  open; a superseded downstream session is closed best-effort.
+  Relaying is not agent semantics: the retryable/uncertain-effect
+  classification is the protocol's own, not a retry policy invented
+  here. The facade adds provenance and failover plumbing, not
+  behavior — it does not choose which model or profile serves (the
+  document declares the chain) and holds no retry policy inside an
+  agent; permission requests, cancellation and uncertain-effect state
+  pass through untouched.
 - Sharing is a document operation: `va export <profile>` extracts the
   profile plus the agent spec it needs and the bindings that name it —
   a self-contained fragment another store can merge.
