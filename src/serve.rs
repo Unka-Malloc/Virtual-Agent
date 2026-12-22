@@ -1843,7 +1843,11 @@ mod tests {
     #[test]
     fn mcp_patch_uses_acp_when_the_sdk_primary_cannot_register_tools() {
         let (s, dir) = store("sdk-acp-mcp");
-        let unit = awp::preset::instantiate("dsh", "p").unwrap();
+        let mut unit = awp::preset::instantiate("dsh", "p").unwrap();
+        let entry = &mut unit.agent;
+        for spec in std::iter::once(&mut entry.spec).chain(entry.alternates.iter_mut()) {
+            spec.command.program = CAT.into();
+        }
         let mut doc = awp::RegistryDocument::default();
         doc.agents.insert(unit.agent.spec.id.clone(), unit.agent);
         doc.profiles.insert("p".into(), unit.profile);

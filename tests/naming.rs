@@ -43,7 +43,7 @@ fn pi_agent(id: &str) -> Value {
         "clientName": "Pi",
         "lane": "rpc",
         "prompt": {"method": "prompt", "params": {"message": "{prompt}"}},
-        "command": {"program": "pi", "args": ["--mode", "rpc"]},
+        "command": {"program": VA, "args": ["--mode", "rpc"]},
     })
 }
 
