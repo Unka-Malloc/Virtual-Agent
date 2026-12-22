@@ -20,9 +20,22 @@ Design premise: same as the sibling projects in
 
 ## Commands
 
+All commands accept `--data-root <dir>` before or after the command.
+For example, `va --data-root /srv/registry list` and
+`va serve --data-root /srv/registry` share one store. Without that flag,
+`va` uses an absolute `VIRTUAL_AGENT_HOME` if set, otherwise `.virtual-agent`
+under an absolute `HOME` or `USERPROFILE`. Invalid defaults fail instead of
+creating a registry in the working directory.
+
+`va serve --adapter-bin <path>` selects the adapter directly. Alternatively
+pass `--config <file>` with trusted launch JSON such as
+`{"runtime":{"adapter_program":"/opt/bin/a4aa"}}`. The flag takes priority
+over the file, then `A4AA_BIN`, then `a4aa` on `PATH`. Session requests and
+registry documents cannot select the adapter.
+
 | command | what it does |
 |---|---|
-| `va init` | create the store (`$VIRTUAL_AGENT_HOME` or `~/.virtual-agent`) |
+| `va init` | create the selected store |
 | `va list [agents\|profiles\|bindings]` | enumerate registry entries |
 | `va find [--json]` | report which known agents this machine actually carries — installed binary, markers-only, or not detected — joined onto registered agents, plus declared programs that do not resolve. Unregistered rows print an add hint (`add: va profile add <name> --preset <id>` for preset-backed agents, `add: va set agent <id> --file <fragment.json>` otherwise); `--json` is the machine form for hosts |
 | `va show <agent\|profile\|binding> <id>` | print one entry as JSON |

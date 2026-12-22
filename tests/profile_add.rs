@@ -16,7 +16,9 @@ fn home(tag: &str) -> PathBuf {
 
 fn va(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
+        .env_remove("VA_CUSTODY_TREE")
         .env("PATH", "")
         .args(args)
         .output()
@@ -25,7 +27,9 @@ fn va(home: &Path, args: &[&str]) -> std::process::Output {
 
 fn va_path(home: &Path, path: &Path, args: &[&str]) -> std::process::Output {
     Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
+        .env_remove("VA_CUSTODY_TREE")
         .env("PATH", path)
         .args(args)
         .output()

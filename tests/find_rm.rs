@@ -27,7 +27,9 @@ fn stderr(out: &Output) -> String {
 
 fn va(home: &Path, args: &[&str]) -> Output {
     Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
+        .env_remove("VA_CUSTODY_TREE")
         .args(args)
         .output()
         .expect("spawn va")
@@ -41,13 +43,15 @@ fn cli_agent(id: &str, program: &str) -> Value {
     })
 }
 
-/// `va find --json` against a controlled machine: `VIRTUAL_AGENT_HOME`
+/// `va find --json` against a controlled machine: `--data-root`
 /// holds the registry, `HOME` holds the marker files detection expands
 /// `{home}` against, and `PATH` is exactly the directory handed in so
 /// stub binaries are the whole detection surface.
 fn find_json(home: &Path, host_home: &Path, path: &Path) -> Value {
     let out = Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
+        .env_remove("VA_CUSTODY_TREE")
         .env("HOME", host_home)
         .env("PATH", path)
         .args(["find", "--json"])
