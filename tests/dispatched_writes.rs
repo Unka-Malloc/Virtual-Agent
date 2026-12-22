@@ -18,7 +18,9 @@ fn home(tag: &str) -> PathBuf {
 
 fn va(home: &Path, args: &[&str]) -> Output {
     Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
+        .env_remove("VA_CUSTODY_TREE")
         .args(args)
         .output()
         .expect("spawn va")
@@ -26,7 +28,8 @@ fn va(home: &Path, args: &[&str]) -> Output {
 
 fn va_dispatched(home: &Path, args: &[&str]) -> Output {
     Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
         .env("VA_CUSTODY_TREE", "1")
         .args(args)
         .output()
@@ -214,9 +217,10 @@ fn a4aa_ancestor_refuses_write_without_marker() {
         &json!({"profile": "P:Two:High", "prompt": null, "fallbacks": []}),
     );
     let out = Command::new(&fake_a4aa)
-        .env("VIRTUAL_AGENT_HOME", &home)
+        .env_remove("VA_CUSTODY_TREE")
+        .args([VA, "--data-root"])
+        .arg(&home)
         .args([
-            VA,
             "set",
             "binding",
             "worker",

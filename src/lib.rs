@@ -38,22 +38,36 @@ pub struct Store {
 }
 
 impl Store {
-    /// `$VIRTUAL_AGENT_HOME`, else `~/.virtual-agent`.
+    /// `$VIRTUAL_AGENT_HOME`, else `~/.virtual-agent`. Panics if neither
+    /// resolves safely. Use `try_default_root` for a recoverable error.
     pub fn default_root() -> PathBuf {
+        Self::try_default_root().expect("cannot determine the Virtual Agent data root")
+    }
+
+    pub fn try_default_root() -> Result<PathBuf> {
         if let Some(h) = std::env::var_os("VIRTUAL_AGENT_HOME") {
-            return PathBuf::from(h);
+            let root = PathBuf::from(h);
+            if !root.is_absolute() {
+                return Err(Error::msg("VIRTUAL_AGENT_HOME must be an absolute path"));
+            }
+            return Ok(root);
         }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os)
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".virtual-agent")
+            .find(|home| home.is_absolute())
+            .map(|home| home.join(".virtual-agent"))
+            .ok_or_else(|| Error::msg("provide --data-root or an absolute HOME or USERPROFILE"))
     }
 
     /// Open the store at `root`, creating it (with an empty registry
     /// document) when absent.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let store = Self { root: root.into() };
+        if store.root.as_os_str().is_empty() {
+            return Err(Error::msg("empty data root"));
+        }
         std::fs::create_dir_all(&store.root).map_err(|e| Error::msg(e.to_string()))?;
         if !store.registry_path().exists() {
             store.save(&RegistryDocument::default(), "init")?;
@@ -65,7 +79,7 @@ impl Store {
     /// registry when absent — suitable for read-only discovery in embedding hosts.
     pub fn open_if_present(root: impl Into<PathBuf>) -> Result<Option<Self>> {
         let store = Self { root: root.into() };
-        if !store.registry_path().is_file() {
+        if store.root.as_os_str().is_empty() || !store.registry_path().is_file() {
             return Ok(None);
         }
         Ok(Some(store))

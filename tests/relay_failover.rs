@@ -76,6 +76,7 @@ const REGISTRY: &str = r#"{
 /// Every request line is logged so the test can count and order the
 /// attempts.
 const STUB: &str = r#"#!/bin/sh
+[ "$VA_CUSTODY_TREE" = 1 ] || exit 3
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "${A4AA_STUB_LOG:-/dev/null}"
   id=$(printf '%s' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+),"method".*/\1/p')
@@ -188,9 +189,11 @@ fn rig_with_stub(tag: &str, stub_body: &str) -> Rig {
     let log = dir.join("requests.log");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_va"))
-        .arg("serve")
-        .env("VIRTUAL_AGENT_HOME", &home)
-        .env("A4AA_BIN", &stub)
+        .args(["serve", "--data-root"])
+        .arg(&home)
+        .arg("--adapter-bin")
+        .arg(&stub)
+        .env_remove("VA_CUSTODY_TREE")
         .env("A4AA_STUB_LOG", &log)
         .env(
             "PATH",

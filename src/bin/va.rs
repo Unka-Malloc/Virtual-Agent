@@ -1,15 +1,18 @@
 //! va — Virtual Agent CLI: the profile-management facade over awp.
 //!
 //! Owns the canonical registry document at `~/.virtual-agent/registry.json`
-//! (`VIRTUAL_AGENT_HOME` overrides). Execution is delegated to the `awp`
+//! (`--data-root` overrides). Execution is delegated to the `awp`
 //! binary — this CLI manages custody, not runtime behavior.
 
 use awp::{ProfilePatch, RegistryDocument};
+use std::path::{Path, PathBuf};
+use virtual_agent::serve::Runtime;
 use virtual_agent::{Error, Result, Store};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:
+        "usage: va [--data-root <dir>] <command> [options]
+  default root: $VIRTUAL_AGENT_HOME or ~/.virtual-agent
   va init
   va list [agents|profiles|bindings]
   va find [--json]                 discover which known agents this machine
@@ -35,8 +38,8 @@ fn usage() -> ! {
   va check                        diff live bindings against baseline.json chains
   va run <profile|binding> [extra awp args...]
   va resolve <profile|binding> [extra awp args...]
-  va serve [--data-root <dir>]    a4aa.v1-compatible session facade over the registry
-                                  ($VIRTUAL_AGENT_HOME or ~/.virtual-agent by default)"
+  va serve [--data-root <dir>] [--adapter-bin <path>] [--config <file>]
+                                  session facade over the registry"
     );
     std::process::exit(2)
 }
@@ -67,8 +70,54 @@ fn positionals(args: &[String], value_flags: &[&str]) -> Vec<String> {
     out
 }
 
-fn open_store() -> Result<Store> {
-    Store::open(Store::default_root())
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchConfig {
+    runtime: Runtime,
+}
+
+fn launch_args(args: &mut Vec<String>) -> Result<(PathBuf, Runtime)> {
+    let mut root = None;
+    let mut adapter = None;
+    let mut config = None;
+    let mut index = 0;
+    while index < args.len() {
+        let slot = match args[index].as_str() {
+            "--data-root" => &mut root,
+            "--adapter-bin" => &mut adapter,
+            "--config" if index == 0 || args[0] == "serve" => &mut config,
+            "--" => break,
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        let flag = args.remove(index);
+        if slot.is_some() {
+            return Err(Error(format!("duplicate {flag}")));
+        }
+        if !args
+            .get(index)
+            .is_some_and(|s| !s.trim().is_empty() && !s.starts_with("--"))
+        {
+            return Err(Error(format!("{flag} needs a path")));
+        }
+        *slot = Some(PathBuf::from(args.remove(index)));
+    }
+    if (adapter.is_some() || config.is_some()) && !args.first().is_some_and(|s| s == "serve") {
+        return Err(Error("--adapter-bin and --config require serve".into()));
+    }
+    let mut runtime = if let Some(file) = config {
+        let bytes =
+            std::fs::read(&file).map_err(|e| Error(format!("read {}: {e}", file.display())))?;
+        serde_json::from_slice::<LaunchConfig>(&bytes)
+            .map_err(|e| Error(format!("invalid launch config: {e}")))?
+            .runtime
+    } else {
+        Runtime::default()
+    };
+    runtime.adapter_program = adapter.or(runtime.adapter_program);
+    Ok((root.map_or_else(Store::try_default_root, Ok)?, runtime))
 }
 
 /// A dispatched session is any process inside an a4aa/awp custody tree:
@@ -174,8 +223,7 @@ fn dispatched_tree_windows() -> bool {
 /// then refuse. The proposal survives in `proposals/` so the operator
 /// can apply it themselves — the session's capability to diagnose and
 /// draft the change is untouched; only applying it is gated.
-fn refuse_dispatched_write(args: &[String]) -> Error {
-    let root = Store::default_root();
+fn refuse_dispatched_write(root: &Path, args: &[String]) -> Error {
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -238,7 +286,7 @@ fn is_write_verb(args: &[String]) -> bool {
 /// materialized fields; `<name>` is only its display label. Ad-hoc argv and
 /// `--file` fragments are refused here; `va set --file` remains the
 /// advanced-custody path.
-fn add_profile(args: &[String]) -> Result<()> {
+fn add_profile(root: &Path, args: &[String]) -> Result<()> {
     if args
         .iter()
         .any(|a| a == "--file" || a == "--program" || a == "--args" || a == "--command")
@@ -266,7 +314,7 @@ fn add_profile(args: &[String]) -> Result<()> {
     if name.is_empty() {
         return Err(Error("profile name is empty".into()));
     }
-    let store = open_store()?;
+    let store = Store::open(root)?;
     let mut doc = store.load()?;
     let unit = awp::instantiate_preset(&preset_id, &name).map_err(|e| Error(e.to_string()))?;
     let agent_id = unit.agent.spec.id.clone();
@@ -294,12 +342,14 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let (root, runtime) = launch_args(&mut args)?;
+    let open_store = || Store::open(&root);
     // Operator-write gate: custody mutations belong to the operator. A
     // caller inside a dispatched agent session keeps every read verb but
     // cannot apply writes — the attempt is preserved as a proposal.
     if is_write_verb(&args) && dispatched_tree() {
-        return Err(refuse_dispatched_write(&args));
+        return Err(refuse_dispatched_write(&root, &args));
     }
     match args.first().map(String::as_str) {
         Some("init") => {
@@ -563,7 +613,7 @@ fn run() -> Result<()> {
             _ => usage(),
         },
         Some("profile") => match args.get(1).map(String::as_str) {
-            Some("add") => add_profile(&args)?,
+            Some("add") => add_profile(&root, &args)?,
             _ => usage(),
         },
         Some("rm") => {
@@ -801,7 +851,10 @@ fn run() -> Result<()> {
                     let reg_path = if let Some(rel) = raw_path.strip_prefix("~/") {
                         std::env::var_os("HOME")
                             .map(std::path::PathBuf::from)
-                            .unwrap_or_default()
+                            .filter(|home| home.is_absolute())
+                            .ok_or_else(|| {
+                                Error("cannot expand ~/ without an absolute HOME".into())
+                            })?
                             .join(rel)
                     } else {
                         std::path::PathBuf::from(raw_path)
@@ -825,32 +878,10 @@ fn run() -> Result<()> {
             }
         }
         Some("serve") => {
-            // The data root is a launch flag, not a baked-in home: a host
-            // points the facade at its own custody directory, while
-            // $VIRTUAL_AGENT_HOME stays the default source.
-            let mut data_root: Option<String> = None;
-            let mut iter = args.iter().skip(1);
-            while let Some(arg) = iter.next() {
-                match arg.as_str() {
-                    "--data-root" => {
-                        data_root = Some(
-                            iter.next()
-                                .ok_or_else(|| Error("--data-root needs a directory".into()))?
-                                .clone(),
-                        );
-                    }
-                    other => {
-                        return Err(Error(format!(
-                            "va serve: unknown argument '{other}' (usage: va serve [--data-root <dir>])"
-                        )));
-                    }
-                }
+            if let Some(other) = args.get(1) {
+                return Err(Error(format!("va serve: unknown argument '{other}'")));
             }
-            let store = match data_root {
-                Some(root) => Store::open(root)?,
-                None => open_store()?,
-            };
-            virtual_agent::serve::run(&store)?;
+            virtual_agent::serve::run_with_runtime(&open_store()?, runtime)?;
         }
         Some(cmd @ ("run" | "resolve")) => {
             let name = args.get(1).ok_or_else(|| Error("missing name".into()))?;

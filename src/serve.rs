@@ -61,8 +61,11 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-fn a4aa_binary() -> String {
-    std::env::var("A4AA_BIN").unwrap_or_else(|_| "a4aa".into())
+/// Trusted launch settings supplied by the host, never by a session request.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Runtime {
+    pub adapter_program: Option<std::path::PathBuf>,
 }
 
 /// The custody record pinned onto a session/open result: which selector
@@ -893,7 +896,18 @@ fn write_downstream(child_in: &Mutex<Option<ChildStdin>>, line: &Value) -> bool 
 /// drops the child's stdin, which closes its sessions exactly as a
 /// direct sidecar teardown would.
 pub fn run(store: &Store) -> Result<()> {
-    let mut command = Command::new(a4aa_binary());
+    run_with_runtime(store, Runtime::default())
+}
+
+pub fn run_with_runtime(store: &Store, runtime: Runtime) -> Result<()> {
+    let program = runtime
+        .adapter_program
+        .or_else(|| std::env::var_os("A4AA_BIN").map(Into::into))
+        .unwrap_or_else(|| "a4aa".into());
+    if program.as_os_str().is_empty() {
+        return Err(Error::msg("adapter program must not be empty"));
+    }
+    let mut command = Command::new(program);
     // va is the local custody host: callers on this wire are already trusted
     // with the host environment, so InheritAll specs may cross the boundary.
     command.arg("serve").arg("--trust-host-env");
@@ -2094,9 +2108,21 @@ mod tests {
 
     #[test]
     fn resolve_spec_env_handles_inherit_all_and_drops_unresolved() {
+        const SOURCE: &str = "VA_TEST_RECIPE_SOURCE";
+        let Ok(env_source) = std::env::var(SOURCE) else {
+            let name = test_env_name("env-source");
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(SOURCE, &name)
+                .env(&name, test_secret("resolved-token"))
+                .env_remove("UNSET_PROXY_VAR_999")
+                .status()
+                .unwrap();
+            assert!(child.success());
+            return;
+        };
         let token_recipe = test_env_name("token-recipe");
-        let env_source = test_env_name("env-source");
-        let resolved = test_secret("resolved-token");
+        let resolved = std::env::var(&env_source).unwrap();
         let api_token = test_env_name("api-token");
         let mut secrets = std::collections::BTreeMap::new();
         secrets.insert(
@@ -2105,7 +2131,6 @@ mod tests {
                 env: env_source.clone(),
             }],
         );
-        std::env::set_var(&env_source, &resolved);
 
         let mut spec = serde_json::json!({
             "command": {

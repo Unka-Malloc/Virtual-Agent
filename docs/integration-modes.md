@@ -41,8 +41,12 @@ deterministic checks wherever its own admission boundary sits.
 ## Sidecar — `va serve`
 
 ```sh
-va serve [--data-root <dir>]
+va serve [--data-root <dir>] [--adapter-bin <path>] [--config <file>]
 ```
+
+The host may pass a trusted `runtime.adapter_program` in the launch JSON
+or use `serve::run_with_runtime` in Rust. `--adapter-bin` wins over the file.
+The registry is selected independently by the global `--data-root` option.
 
 An `a4aa.v1`-compatible session facade over a managed `a4aa serve` child:
 `session/open` names a binding, the facade resolves it through the
