@@ -27,7 +27,9 @@ fn registry(home: &Path) -> Value {
 
 fn va(home: &Path, args: &[&str]) -> Output {
     Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
+        .env_remove("VA_CUSTODY_TREE")
         .args(args)
         .output()
         .expect("spawn va")
@@ -235,7 +237,9 @@ fn profile_add_uses_the_derived_key() {
     }
     let path = std::env::join_paths([bin.as_path()]).unwrap();
     let out = Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", &home)
+        .arg("--data-root")
+        .arg(&home)
+        .env_remove("VA_CUSTODY_TREE")
         .env("PATH", path)
         .args(["profile", "add", "p", "--preset", "pi"])
         .output()

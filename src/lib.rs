@@ -38,22 +38,36 @@ pub struct Store {
 }
 
 impl Store {
-    /// `$VIRTUAL_AGENT_HOME`, else `~/.virtual-agent`.
+    /// `$VIRTUAL_AGENT_HOME`, else `~/.virtual-agent`. Panics if neither
+    /// resolves safely. Use `try_default_root` for a recoverable error.
     pub fn default_root() -> PathBuf {
+        Self::try_default_root().expect("cannot determine the Virtual Agent data root")
+    }
+
+    pub fn try_default_root() -> Result<PathBuf> {
         if let Some(h) = std::env::var_os("VIRTUAL_AGENT_HOME") {
-            return PathBuf::from(h);
+            let root = PathBuf::from(h);
+            if !root.is_absolute() {
+                return Err(Error::msg("VIRTUAL_AGENT_HOME must be an absolute path"));
+            }
+            return Ok(root);
         }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os)
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".virtual-agent")
+            .find(|home| home.is_absolute())
+            .map(|home| home.join(".virtual-agent"))
+            .ok_or_else(|| Error::msg("provide --data-root or an absolute HOME or USERPROFILE"))
     }
 
     /// Open the store at `root`, creating it (with an empty registry
     /// document) when absent.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let store = Self { root: root.into() };
+        if store.root.as_os_str().is_empty() {
+            return Err(Error::msg("empty data root"));
+        }
         std::fs::create_dir_all(&store.root).map_err(|e| Error::msg(e.to_string()))?;
         if !store.registry_path().exists() {
             store.save(&RegistryDocument::default(), "init")?;
@@ -65,7 +79,7 @@ impl Store {
     /// registry when absent — suitable for read-only discovery in embedding hosts.
     pub fn open_if_present(root: impl Into<PathBuf>) -> Result<Option<Self>> {
         let store = Self { root: root.into() };
-        if !store.registry_path().is_file() {
+        if store.root.as_os_str().is_empty() || !store.registry_path().is_file() {
             return Ok(None);
         }
         Ok(Some(store))
@@ -99,26 +113,34 @@ impl Store {
     /// exists yet (pre-seal installs) the file loads unguarded; the
     /// first validated write seals it.
     pub fn load(&self) -> Result<RegistryDocument> {
-        self.check_seal()?;
-        let text =
-            std::fs::read_to_string(self.registry_path()).map_err(|e| Error::msg(e.to_string()))?;
-        let mut doc: RegistryDocument = serde_json::from_str(&text)
-            .map_err(|e| Error::msg(format!("registry document corrupt: {e}")))?;
-        if let Err(e) = self.prune_retired(&mut doc) {
-            eprintln!("va: retired-profile prune could not persist: {e}");
+        self.load_snapshot().map(|(doc, _)| doc)
+    }
+
+    /// Keep the custody pin with the document, even if another writer
+    /// replaces the registry before the caller materializes its candidates.
+    fn load_snapshot(&self) -> Result<(RegistryDocument, String)> {
+        let (mut doc, mut hash) = self.read_verified()?;
+        if Self::prune_retired(&mut doc) {
+            hash = match self.save_with_hash(&doc, "retire") {
+                Ok(hash) => hash,
+                Err(e) => {
+                    eprintln!("va: retired-profile prune could not persist: {e}");
+                    // The cleaned view still serves, not the stale file.
+                    let bytes =
+                        serde_json::to_vec_pretty(&doc).map_err(|e| Error::msg(e.to_string()))?;
+                    fnv1a_hex(&bytes)
+                }
+            };
         }
-        Ok(doc)
+        Ok((doc, hash))
     }
 
     /// Profiles past their `retiresAt` leave the document for good — the
     /// vendor's deadline is a custody fact, not a resolve-time hint.
     /// Bindings heal through `retire_profiles` (a retired primary
     /// promotes its first surviving fallback; a fully spent chain goes
-    /// vacant), and the prune lands through `save` so it snapshots and
-    /// validates like any other write. A prune that cannot be persisted
-    /// surfaces to the caller: the cleaned in-memory view is still
-    /// authoritative, but the failed custody write is never silent.
-    fn prune_retired(&self, doc: &mut RegistryDocument) -> Result<()> {
+    /// vacant). Return whether the cleaned document needs saving.
+    fn prune_retired(doc: &mut RegistryDocument) -> bool {
         let now = awp::jiff::Timestamp::now();
         let retired: std::collections::BTreeSet<String> =
             doc.profiles
@@ -131,13 +153,13 @@ impl Store {
                 .map(|(id, _)| id.clone())
                 .collect();
         if retired.is_empty() {
-            return Ok(());
+            return false;
         }
         doc.profiles.retain(|id, _| !retired.contains(id));
         for binding in doc.bindings.values_mut() {
             binding.retire_profiles(&retired);
         }
-        self.save(doc, "retire")
+        true
     }
 
     /// Validate then atomically persist, recording the operation that
@@ -147,6 +169,10 @@ impl Store {
     /// recoverable. The written bytes are sealed so a later side-channel
     /// edit stands out at `load`.
     pub fn save(&self, doc: &RegistryDocument, op: &str) -> Result<()> {
+        self.save_with_hash(doc, op).map(|_| ())
+    }
+
+    fn save_with_hash(&self, doc: &RegistryDocument, op: &str) -> Result<String> {
         Registry::from_document(doc.clone())
             .map_err(|e| Error::msg(format!("invalid registry document: {e}")))?;
         let text = serde_json::to_string_pretty(doc).map_err(|e| Error::msg(e.to_string()))?;
@@ -181,7 +207,7 @@ impl Store {
     /// just detected. `baseline.json` — the declared-chain table `va
     /// check` audits against — seals alongside it: a hand-edited baseline
     /// would otherwise legitimize a drifted registry at check time.
-    fn write_seal(&self, bytes: &[u8], op: &str) -> Result<()> {
+    fn write_seal(&self, bytes: &[u8], op: &str) -> Result<String> {
         std::fs::write(self.sealed_copy_path(), bytes).map_err(|e| Error::msg(e.to_string()))?;
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -201,15 +227,17 @@ impl Store {
                 serde_json::Value::Null
             }
         };
+        let hash = fnv1a_hex(bytes);
         let meta = serde_json::json!({
-            "hash": fnv1a_hex(bytes),
+            "hash": hash,
             "baseline_hash": baseline_hash,
             "ts_ms": ts_ms,
             "op": op,
             "actor": actor_tag(),
         });
         std::fs::write(self.seal_meta_path(), meta.to_string())
-            .map_err(|e| Error::msg(e.to_string()))
+            .map_err(|e| Error::msg(e.to_string()))?;
+        Ok(hash)
     }
 
     /// Bless the live registry file as trusted — the explicit adopt path
@@ -223,7 +251,7 @@ impl Store {
             .map_err(|e| Error::msg(format!("registry document corrupt: {e}")))?;
         Registry::from_document(doc)
             .map_err(|e| Error::msg(format!("invalid registry document: {e}")))?;
-        self.write_seal(text.as_bytes(), op)
+        self.write_seal(text.as_bytes(), op).map(|_| ())
     }
 
     /// Refuse a registry whose bytes no longer match the seal. On
@@ -231,22 +259,38 @@ impl Store {
     /// bytes restored — a side-channel edit never becomes effective. A
     /// missing seal means the install predates sealing; the file loads
     /// and the next sanctioned write seals it.
-    fn check_seal(&self) -> Result<()> {
-        let meta_path = self.seal_meta_path();
-        let Ok(meta_text) = std::fs::read_to_string(&meta_path) else {
-            return Ok(());
+    fn read_verified(&self) -> Result<(RegistryDocument, String)> {
+        let meta = match std::fs::read_to_string(self.seal_meta_path()) {
+            Ok(text) => {
+                let meta: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| Error::msg(format!("registry seal corrupt: {e}")))?;
+                // Rollback re-seals the baseline, so restore it first.
+                self.check_baseline_seal(&meta)?;
+                Some(meta)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::msg(e.to_string())),
         };
-        let meta: serde_json::Value = serde_json::from_str(&meta_text)
-            .map_err(|e| Error::msg(format!("registry seal corrupt: {e}")))?;
-        // The baseline check runs before any registry rollback so a
-        // combined tamper restores the declared chains first — a
-        // rollback `save` re-seals whatever baseline is on disk.
-        self.check_baseline_seal(&meta)?;
-        let sealed_hash = meta["hash"].as_str().unwrap_or_default();
         let live = std::fs::read(self.registry_path()).map_err(|e| Error::msg(e.to_string()))?;
-        if fnv1a_hex(&live) == sealed_hash {
-            return Ok(());
+        let hash = fnv1a_hex(&live);
+        if let Some(meta) = meta {
+            let sealed_hash = meta["hash"]
+                .as_str()
+                .ok_or_else(|| Error::msg("registry seal corrupt: missing hash"))?;
+            if hash != sealed_hash {
+                return self.rollback_registry(&live, sealed_hash);
+            }
         }
+        let doc = serde_json::from_slice(&live)
+            .map_err(|e| Error::msg(format!("registry document corrupt: {e}")))?;
+        Ok((doc, hash))
+    }
+
+    fn rollback_registry(
+        &self,
+        live: &[u8],
+        sealed_hash: &str,
+    ) -> Result<(RegistryDocument, String)> {
         let sealed = std::fs::read(self.sealed_copy_path()).map_err(|_| {
             Error::msg(
                 "registry file modified outside va (seal mismatch) and the sealed copy is missing; refusing to adopt it",
@@ -259,11 +303,12 @@ impl Store {
         }
         // Evidence first, then rollback: archive the tampered bytes so the
         // incident is inspectable, then restore the trusted state.
-        let _ = self.record_snapshot(&live, "integrity-violation");
+        let _ = self.record_snapshot(live, "integrity-violation");
         let doc: RegistryDocument = serde_json::from_slice(&sealed)
             .map_err(|e| Error::msg(format!("sealed registry corrupt: {e}")))?;
         eprintln!("va: registry modified outside sanctioned writes; rolled back to sealed state");
-        self.save(&doc, "integrity-rollback")
+        let hash = self.save_with_hash(&doc, "integrity-rollback")?;
+        Ok((doc, hash))
     }
 
     /// The declared-chain baseline seals with the registry; a live
@@ -820,7 +865,7 @@ mod tests {
         .unwrap();
         store.save(&doc, "set").unwrap();
 
-        let loaded = store.load().unwrap();
+        let (loaded, hash) = store.load_snapshot().unwrap();
         assert!(!loaded.profiles.contains_key("promo"));
         let awp::Binding::Full(full) = loaded.bindings.get("worker").unwrap() else {
             panic!("the binding survives through promotion")
@@ -829,6 +874,9 @@ mod tests {
         // The persisted document already reflects the prune.
         let text = std::fs::read_to_string(store.registry_path()).unwrap();
         assert!(!text.contains("promo"));
+        assert_eq!(hash, fnv1a_hex(text.as_bytes()));
+        assert_eq!(text, serde_json::to_string_pretty(&loaded).unwrap());
+        assert!(store.commits().unwrap().iter().any(|c| c.op == "retire"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -844,31 +892,52 @@ mod tests {
         awp::Registry::from_document(out).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
-    /// A write through `save` seals the bytes; a later side-channel edit
+
+    #[test]
+    fn snapshot_refuses_unreadable_or_incomplete_seals() {
+        let (s, dir) = store("seal-read-error");
+        std::fs::write(s.seal_meta_path(), "{}").unwrap();
+        assert!(s.load().is_err());
+        std::fs::remove_file(s.seal_meta_path()).unwrap();
+        std::fs::create_dir(s.seal_meta_path()).unwrap();
+        assert!(s.load().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `seal` adopts the reviewed bytes; a later side-channel edit
     /// is refused at `load`: the tampered file lands in snapshots as
     /// `integrity-violation` evidence and the sealed state is restored.
     #[test]
     fn seal_rejects_side_channel_edit() {
         let (s, dir) = store("seal");
-        s.save(&doc_with_profile(), "set").unwrap();
+        let trusted = doc_with_profile();
+        let compact = serde_json::to_vec(&trusted).unwrap();
+        std::fs::write(s.registry_path(), &compact).unwrap();
+        s.seal("seal").unwrap();
         // The bypass: write registry.json directly, as any process can.
-        let mut tampered: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(s.registry_path()).unwrap()).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         tampered["profiles"]["evil"] = serde_json::json!({"agent": "example-agent"});
-        std::fs::write(
-            s.registry_path(),
-            serde_json::to_string_pretty(&tampered).unwrap(),
-        )
-        .unwrap();
+        let tampered = serde_json::to_vec_pretty(&tampered).unwrap();
+        std::fs::write(s.registry_path(), &tampered).unwrap();
 
-        let loaded = s.load().unwrap();
+        let (loaded, hash) = s.load_snapshot().unwrap();
         assert!(!loaded.profiles.contains_key("evil"));
         assert!(loaded.profiles.contains_key("p"));
+        let restored = std::fs::read(s.registry_path()).unwrap();
+        assert_eq!(restored, serde_json::to_vec_pretty(&trusted).unwrap());
+        assert_eq!(hash, fnv1a_hex(&restored));
         // The tampered bytes are preserved as incident evidence.
         let commits = s.commits().unwrap();
-        assert!(commits.iter().any(|c| c.op == "integrity-violation"));
+        let evidence = commits
+            .iter()
+            .find(|c| c.op == "integrity-violation")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(s.snapshots_dir().join(&evidence.name)).unwrap(),
+            tampered
+        );
         // And the restored state is itself sealed — the next load is clean.
-        let _ = s.load().unwrap();
+        assert_eq!(s.load_snapshot().unwrap().1, hash);
         let _ = std::fs::remove_dir_all(dir);
     }
 

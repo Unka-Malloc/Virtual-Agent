@@ -17,7 +17,9 @@ fn home(tag: &str) -> PathBuf {
 
 fn va(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(VA)
-        .env("VIRTUAL_AGENT_HOME", home)
+        .arg("--data-root")
+        .arg(home)
+        .env_remove("VA_CUSTODY_TREE")
         .args(args)
         .output()
         .expect("spawn va")
@@ -25,6 +27,68 @@ fn va(home: &Path, args: &[&str]) -> std::process::Output {
 
 fn write_json(path: &Path, value: &Value) {
     std::fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
+#[test]
+fn explicit_root_wins_and_invalid_defaults_never_create_a_local_store() {
+    let dir = home("root");
+    let mut cmd = Command::new(VA);
+    cmd.current_dir(&dir)
+        .env_remove("VA_CUSTODY_TREE")
+        .env_remove("VIRTUAL_AGENT_HOME")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .arg("init");
+    assert!(!cmd.output().unwrap().status.success());
+    cmd.env("HOME", ".").env("USERPROFILE", "");
+    assert!(!cmd.output().unwrap().status.success());
+    cmd.env("VIRTUAL_AGENT_HOME", "");
+    assert!(!cmd.output().unwrap().status.success());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let chosen = dir.join("chosen");
+    cmd.env("VIRTUAL_AGENT_HOME", dir.join("legacy"))
+        .arg("--data-root");
+    assert!(!cmd.output().unwrap().status.success());
+    assert!(cmd.arg(&chosen).output().unwrap().status.success());
+    assert!(chosen.join("registry.json").is_file());
+    assert!(!dir.join("legacy").exists());
+    assert!(!cmd
+        .args(["--data-root", ""])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_launch_file_selects_adapter_and_flag_overrides_it() {
+    let dir = home("adapter");
+    let config = dir.join("launch.json");
+    let mut cmd = Command::new(VA);
+    cmd.current_dir(&dir)
+        .env("A4AA_BIN", dir.join("missing"))
+        .arg("--data-root")
+        .arg(&dir)
+        .args(["serve", "--config"])
+        .arg(&config);
+    assert!(!cmd.output().unwrap().status.success());
+    assert!(!dir.join("registry.json").exists());
+    write_json(&config, &json!({"runtime":{"adapter_program":"true"}}));
+    assert!(cmd.output().unwrap().status.success());
+    write_json(
+        &config,
+        &json!({"runtime":{"adapter_program":dir.join("missing")}}),
+    );
+    assert!(!cmd.output().unwrap().status.success());
+    assert!(cmd
+        .args(["--adapter-bin", "true"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn seed_doc(home: &Path, doc: Value) {
