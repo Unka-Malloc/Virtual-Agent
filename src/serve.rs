@@ -265,7 +265,7 @@ where
 }
 
 /// Resolve `selector` in-process against `store` at `now`:
-/// - verifies `registry.seal.json` + `baseline.json` integrity via `store.load()`,
+/// - verifies the registry and baseline seals before resolving the snapshot,
 /// - filters `availability` (`notBefore` / `notAfter`) and `cooldowns`,
 /// - applies optional per-request `patch` overlay without mutating disk,
 /// - stamps any host-discovered executable (`resolve_program`, e.g. app-bundle
@@ -287,9 +287,7 @@ where
         Selector::Binding(id) => ("binding", id),
         Selector::Profile(id) => ("profile", id),
     };
-    let mut doc = store.load()?;
-    let registry_text = std::fs::read_to_string(store.registry_path()).unwrap_or_default();
-    let registry_hash = fnv1a_hex(registry_text.as_bytes());
+    let (mut doc, registry_hash) = store.load_snapshot()?;
     let profile_ids: Vec<String> = match selector {
         Selector::Binding(id) => {
             let binding = doc
@@ -423,8 +421,7 @@ pub fn open_chain(store: &Store, params: &Map<String, Value>) -> Result<Vec<Cand
             ))
         }
     };
-    let mut doc = store.load()?;
-    let registry_text = std::fs::read_to_string(store.registry_path()).unwrap_or_default();
+    let (mut doc, registry_hash) = store.load_snapshot()?;
     let profile_ids: Vec<String> = if selector == "binding" {
         let binding = doc
             .bindings
@@ -523,7 +520,7 @@ pub fn open_chain(store: &Store, params: &Map<String, Value>) -> Result<Vec<Cand
                 selector: format!("{selector}:{label}"),
                 profile: agent.profile().id.clone(),
                 spec_hash,
-                registry_hash: fnv1a_hex(registry_text.as_bytes()),
+                registry_hash: registry_hash.clone(),
                 va_version: env!("CARGO_PKG_VERSION"),
             };
             let mut out = Map::new();
@@ -1646,7 +1643,55 @@ mod tests {
         assert_eq!(custody.selector, "binding:worker");
         assert_eq!(custody.profile, "p");
         assert_eq!(custody.spec_hash.len(), 16);
-        assert_eq!(custody.registry_hash.len(), 16);
+        assert_eq!(
+            custody.registry_hash,
+            fnv1a_hex(&std::fs::read(s.registry_path()).unwrap())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chain_pins_exact_snapshot_bytes_before_and_after_first_seal() {
+        let (s, dir) = store("pre-seal");
+        seed(&s);
+        let compact = serde_json::to_vec(&s.load().unwrap()).unwrap();
+        std::fs::write(s.registry_path(), &compact).unwrap();
+        std::fs::remove_file(s.seal_meta_path()).unwrap();
+        std::fs::remove_file(s.sealed_copy_path()).unwrap();
+
+        let params = serde_json::json!({"profile": "p"});
+        let (open, custody) = open_params(&s, params.as_object().unwrap()).unwrap();
+        assert_eq!(open["spec"]["command"]["program"], ECHO);
+        assert_eq!(custody.registry_hash, fnv1a_hex(&compact));
+        assert!(!s.seal_meta_path().exists());
+
+        s.seal("seal").unwrap();
+        let resolved =
+            resolve_virtual_chain(&s, Selector::Profile("p"), None, None, |_, _| None).unwrap();
+        assert_eq!(resolved[0].agent.spec().command.program, ECHO);
+        assert_eq!(resolved[0].custody.registry_hash, fnv1a_hex(&compact));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chain_pins_the_cleaned_snapshot_even_if_retirement_cannot_persist() {
+        let (s, dir) = store("failed-prune");
+        seed(&s);
+        let cleaned = std::fs::read(s.registry_path()).unwrap();
+        let mut doc = s.load().unwrap();
+        let mut expired = doc.profiles["p"].clone();
+        expired.retires_at = Some("2000-01-01".into());
+        doc.profiles.insert("expired".into(), expired);
+        s.save(&doc, "set").unwrap();
+        let original = std::fs::read(s.registry_path()).unwrap();
+        std::fs::create_dir(s.registry_path().with_extension("json.tmp")).unwrap();
+
+        let params = serde_json::json!({"binding": "worker"});
+        let chain = open_chain(&s, params.as_object().unwrap()).unwrap();
+        assert_eq!(chain[0].custody.profile, "p");
+        assert_eq!(chain[0].custody.registry_hash, fnv1a_hex(&cleaned));
+        assert_eq!(std::fs::read(s.registry_path()).unwrap(), original);
+        assert!(!s.load().unwrap().profiles.contains_key("expired"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1737,6 +1782,38 @@ mod tests {
         // Distinct candidates pin distinct spec hashes under one selector.
         assert_ne!(chain[0].custody.spec_hash, chain[1].custody.spec_hash);
         assert_eq!(chain[0].custody.selector, "binding:duo");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chain_custody_stays_with_the_loaded_snapshot_during_rotation() {
+        let (s, dir) = store("rotate");
+        seed_chain(&s);
+        let before = std::fs::read(s.registry_path()).unwrap();
+        let mut next = s.load().unwrap();
+        next.agents.get_mut("a").unwrap().spec.command.program = CAT.into();
+        let chain = resolve_virtual_chain(&s, Selector::Binding("duo"), None, None, |id, _| {
+            if id == "a" {
+                s.save(&next, "rotate").unwrap();
+            }
+            None
+        })
+        .unwrap();
+        let after = std::fs::read(s.registry_path()).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].agent.spec().command.program, ECHO);
+        for candidate in chain {
+            assert_eq!(candidate.custody.registry_hash, fnv1a_hex(&before));
+        }
+
+        let params = serde_json::json!({"binding": "duo"});
+        let reopened = open_chain(&s, params.as_object().unwrap()).unwrap();
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened[0].params["spec"]["command"]["program"], CAT);
+        for candidate in reopened {
+            assert_eq!(candidate.custody.registry_hash, fnv1a_hex(&after));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
